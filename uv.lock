@@ -1303,6 +1303,12 @@ test = [
     { name = "pytest" },
 ]
 
+[package.dev-dependencies]
+dev = [
+    { name = "matplotlib" },
+    { name = "pytest" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "brian2", specifier = ">=2.5" },
@@ -1312,6 +1318,12 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'test'" },
 ]
 provides-extras = ["plot", "test"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "matplotlib" },
+    { name = "pytest" },
+]
 
 [[package]]
 name = "sqlalchemy"

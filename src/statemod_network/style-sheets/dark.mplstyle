@@ -1,0 +1,60 @@
+# dark style, copied from utils/plot_tools/style-sheets/dark.py (lab notes, read in dark mode)
+### FIGURE
+figure.facecolor: 1f1f1f
+figure.dpi: 150
+figure.figsize: 1.5, 1.2 # ratio width/height = 1.25
+figure.titlesize: 7
+figure.subplot.left: 0.3
+figure.subplot.right: 0.95
+figure.subplot.bottom: 0.3
+figure.subplot.top: 0.95
+savefig.transparent: False 
+savefig.facecolor: 1f1f1f
+# figure.titleweight: bold
+figure.autolayout: False # When True, automatically adjust subplot
+
+### LINE
+lines.linewidth: 1
+lines.color: lightgrey
+
+### PATCHES
+patch.facecolor: 0072B2
+
+### LEGEND
+legend.fontsize: 7
+
+### TICKS
+xtick.direction: out
+ytick.direction: out
+xtick.color: lightgrey
+ytick.color: lightgrey
+
+### FONTS
+# font.family: sans-serif
+# font.sans-serif: Avenir, 'Avenir Next LT Pro', Arial, Helvetica, sans-serif
+# font.weight: bold
+font.size: 7
+
+### AXES
+axes.grid: False
+axes.facecolor: 1f1f1f
+axes.edgecolor: lightgrey
+axes.labelcolor: lightgrey
+axes.titlecolor: lightgrey
+axes.linewidth: 1.0
+axes.titlesize: 7
+# axes.titleweight: bold
+axes.labelsize: 7
+# axes.labelweight: bold
+axes.spines.top: False
+axes.spines.right: False
+axes.prop_cycle: cycler('color', ['lightgrey', '0072B2', '009E73', 'D55E00', 'CC79A7', 'F0E442', '56B4E9'])
+
+
+### LINES
+lines.markersize: 2.5 # marker size, in points
+
+### TEXT
+text.color: lightgrey 
+
+
