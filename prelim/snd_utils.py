@@ -144,6 +144,8 @@ def _zoom(t, tzoom):
 def plot_afferents(data, ax, tzoom=None):
     rmax = 0
     for k, aff in enumerate(data['model'].get('afferents', {})):
+        if 'rate' not in data['model']['afferents'][aff]:
+            continue  # explicit spike times (SpikeGeneratorGroup)
         t, rate = afferent_rate(data, aff)
         cond = _zoom(t, tzoom)
         ax.plot(t[cond], rate[cond], color='grey', lw=1+k, label=aff)
