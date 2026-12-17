@@ -22,12 +22,12 @@ sys.path.insert(0, str(HERE.parents[1] / 'prelim'))  # snd_utils, used by baseli
 from baseline import Model
 from statemod_network.scan import Scan
 
-scan = Scan(Model, 'slow-oscill-v3',
+scan = Scan(Model, 'slow-oscill-v4',
             target_pops=['L5Exc'],
-            band=(3., 7.),          # Hz
+            band=(2., 7.),          # Hz
             amp_min=8.,             # mV peak-to-peak (also the score cap)
             range_=4.,              # parameters in [x/4, x*4]
-            rate_max={'TcExc': 20., 'ReInh': 40., 'L5Exc': 20., 'L5Inh': 40.},  # Hz
+            rate_max={'TcExc': 10., 'ReInh': 10., 'L5Exc': 5., 'L5Inh': 10.},  # Hz
             v_floor=-85.,           # mV, 1st percentile of V
             bg='BgExc',
             tstop=3000*ms, t_transient=500*ms,
