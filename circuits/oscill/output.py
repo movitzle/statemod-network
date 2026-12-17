@@ -3,6 +3,7 @@ slow-oscill-v3-tpe, trial 6660, exported from optuna_results.ipynb
 (baseline.py with: K_TcExc_L5Exc=38, K_L5Exc_TcExc=3, K_L5Inh_L5Exc=39, K_L5Exc_L5Exc=85, K_L5Exc_L5Inh=51, K_BgExc_TcExc=36, BG_rate=1.356)
 
 """
+# %%
 import sys
 
 import numpy as np
@@ -56,3 +57,11 @@ Model = {
 
 t = su.time_array(Model)
 Model['afferents']['BgExc']['rate'] = 1.356*Hz*np.ones(len(t))
+
+# %%
+if __name__ == '__main__':
+    # run the simulation (V of 3 neurons per population) and plot it
+    data = su.simulation(Model, with_Vm=3, verbose=True)
+    fig, AX = su.activity_plots(data, figsize=(10, 8))
+    plt.show()
+# %%
