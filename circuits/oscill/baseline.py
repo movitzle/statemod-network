@@ -62,6 +62,8 @@ Model['afferents']['BgExc']['rate'] = 5.*Hz*np.ones(len(t))
 
 # %%
 if __name__ == '__main__':
+    from statemod_network import set_style
+    set_style('dark')
     # run the simulation (V of 3 neurons per population) and plot it
     data = su.simulation(Model, with_Vm=3, verbose=True)
     fig, AX = su.activity_plots(data, figsize=(10, 8))

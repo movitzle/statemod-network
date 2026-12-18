@@ -1,35 +1,33 @@
 """
-Optuna search for an oscillatory regime of a circuit, varying its connectivity
-and background drive (weights fixed). Shared by the circuits of `circuits/`:
-each one configures a `Scan` with its baseline model and its criteria, e.g.
+Generic Optuna scan of a circuit: varies a chosen set of parameters around a
+baseline model, simulates each trial, and scores it with a criterion. The
+circuits of `circuits/` define what is varied and how a trial is selected:
 
-    from statemod_network.scan import Scan
+    from statemod_network.scan import Scan, Criterion, Indegree, AfferentRate, all_indegrees
     from baseline import Model
-    scan = Scan(Model, 'slow-oscill-v3', target_pops=['L5Exc'], band=(3., 7.), amp_min=8.)
+
+    class MyCriterion(Criterion):
+        CATEGORIES = {...}                      # see Criterion
+        def measures(self, rec): ...            # -> dict with violations and score
+
+    params = all_indegrees(Model) + [AfferentRate(Model, 'BgExc', name='BG_rate')]
+    scan = Scan(Model, 'my-study-v1', params, MyCriterion())
     if __name__ == '__main__':
         scan.cli(__doc__)
 
-Parameters (log-uniform in [x/RANGE, x*RANGE] around the baseline value x):
-    K_<pre>_<post> : indegree of each projection (integer, capped at N_pre)
-    BG_rate        : rate of the BG afferents (Hz)
+Parameters (`Param` objects): log-uniform in [low, high]; every parameter of
+the model that is not in the list stays at its baseline value.
+    Indegree(Model, pre, post)    -> 'K_<pre>_<post>' (integer, capped at N_pre)
+    AfferentRate(Model, aff)      -> '<aff>_rate' (Hz, constant in time)
+    default range: [x/range_, x*range_] around the baseline value x; a baseline
+    of 0 (e.g. a projection switched off) needs explicit `low` and `high`.
+In the analysis a parameter is expressed relative to its reference value: the
+baseline value (or the geometric center of [low, high] when the baseline is 0).
 
-Target: a synchronous oscillation of the membrane potential of TARGET_POPS
-with a peak-to-peak amplitude > AMP_MIN in BAND, in a physiological regime.
-
-Measures (per population, stored in the trial user attribute 'm'):
-    amp  : peak-to-peak amplitude of the BAND-passed mean V (mean over
-           N_RECORD neurons, V clipped at VT; 2 x median Hilbert envelope)
-    freq : peak frequency of the mean-V power spectrum (1-30 Hz)
-    rate : population firing rate
-    vlow : 1st percentile of single-neuron V
-all after the initial transient T_TRANSIENT.
-
-score (maximized) = min over TARGET_POPS of amp, capped at AMP_MIN, 0 if runaway
-constraints (feasible when all <= 0):
-    band  : peak frequency of TARGET_POPS in BAND
-    rate  : rate of every population below RATE_MAX
-    vfloor: vlow of every population above V_FLOOR
-hit = feasible and amp >= AMP_MIN for all TARGET_POPS
+Each trial simulates `tstop`, records V (N_RECORD neurons per population,
+clipped at VT, sampled every V_DT) and the population rates, and passes this
+record to the criterion; its measures are stored in the trial user attribute
+'m'. Runaway networks (mean rate > MAX_RATE) are stopped early.
 
 Samplers:
     qmc : scrambled Sobol sequence, an unbiased map of the space. One study per
@@ -40,10 +38,7 @@ Samplers:
 """
 import os, copy, time, pathlib, argparse, warnings
 
-os.environ.setdefault('OMP_NUM_THREADS', '1')  # one core per worker
-
 import numpy as np
-from scipy.signal import butter, sosfiltfilt, hilbert, welch
 
 import optuna
 import brian2 as b2
@@ -59,7 +54,7 @@ CLI_USAGE = """
     uv run <circuit>/optuna_scan.py show            # counts, best hits, hit ranges
     uv run <circuit>/optuna_scan.py summary --save  # -> data/optuna/<study>-summary.png
     uv run <circuit>/optuna_scan.py projections --save
-    uv run <circuit>/optuna_scan.py best 3 --save   # V traces of the 3 largest hits
+    uv run <circuit>/optuna_scan.py best 3 --save   # V traces of the 3 best hits
     uv run <circuit>/optuna_scan.py trial w03:12    # re-run one trial
 """
 
@@ -87,44 +82,185 @@ def _figsize(w, h):
     return (w*s, h*s)
 
 
+# ------------------------------------------------------------------ #
+#    parameters
+# ------------------------------------------------------------------ #
+
+class Param:
+    """
+    a scanned parameter: log-uniform in [low, high], `apply(M, value)` sets it
+    in a model copy (subclasses are classes, not closures: the scan is pickled
+    into the workers)
+    """
+
+    def __init__(self, name, baseline, low, high, is_int=False):
+        if not 0 < low < high:
+            raise ValueError('%s: need 0 < low < high (log-uniform), got [%g, %g]'
+                             % (name, low, high))
+        self.name, self.baseline, self.low, self.high = name, baseline, low, high
+        self.is_int = is_int
+
+    @property
+    def ref(self):
+        """ reference value of the analysis (value / ref) """
+        return self.baseline if self.baseline > 0 else np.sqrt(self.low*self.high)
+
+    def apply(self, M, value):
+        raise NotImplementedError
+
+    def suggest(self, trial):
+        f = trial.suggest_int if self.is_int else trial.suggest_float
+        return f(self.name, self.low, self.high, log=True)
+
+    def __repr__(self):
+        return '%s(%s: %g in [%g, %g])' % (type(self).__name__, self.name,
+                                           self.baseline, self.low, self.high)
+
+
+def _n_pre(Model, pop):
+    group = 'populations' if pop in Model['populations'] else 'afferents'
+    return Model[group][pop]['N']
+
+
+class Indegree(Param):
+    """ indegree of the projection pre -> post, 'K_<pre>_<post>' """
+
+    def __init__(self, Model, pre, post, range_=4., low=None, high=None):
+        k = int(Model['projections'][(pre, post)]['indegree'])
+        n_pre = _n_pre(Model, pre)
+        low = max(1, int(k/range_)) if low is None else low
+        high = max(2, min(int(k*range_), n_pre)) if high is None else min(high, n_pre)
+        super().__init__('K_%s_%s' % (pre, post), k, low, high, is_int=True)
+        self.projection = (pre, post)
+
+    def apply(self, M, value):
+        M['projections'][self.projection]['indegree'] = int(value)
+
+
+class AfferentRate(Param):
+    """ constant rate (Hz) of the afferent `aff`, '<aff>_rate' by default """
+
+    def __init__(self, Model, aff, range_=4., low=None, high=None, name=None):
+        r = float(np.mean(Model['afferents'][aff]['rate']/Hz))
+        super().__init__(name or '%s_rate' % aff, r,
+                         r/range_ if low is None else low,
+                         r*range_ if high is None else high)
+        self.afferent = aff
+
+    def apply(self, M, value):
+        M['afferents'][self.afferent]['rate'] = value*Hz*np.ones(int(M['tstop']/M['dt']))
+
+
+def all_indegrees(Model, range_=4., exclude=()):
+    """ an Indegree for every projection of Model except those in `exclude` """
+    return [Indegree(Model, pre, post, range_=range_)
+            for (pre, post) in Model['projections'] if (pre, post) not in exclude]
+
+
+# ------------------------------------------------------------------ #
+#    criterion
+# ------------------------------------------------------------------ #
+
+class Criterion:
+    """
+    how a circuit's trials are measured and selected (subclassed in circuits/)
+
+    measures(rec) must return a JSON-serializable dict with at least
+        'exploded'   : bool
+        'violations' : {constraint: value}, feasible when all <= 0
+        'score'      : float, maximized by optuna
+    plus any measures; those given per population ({pop: value}) become the
+    columns '<measure>_<pop>' of Scan.load_table.
+
+    rec, the record of a trial (see Scan.simulate):
+        t (ms), dt (ms), V {pop: (n, T) mV, clipped at VT}, rate {pop: (T,) Hz,
+        population rate averaged in bins of dt}, mean_rate {pop: Hz},
+        exploded, t_transient (ms)
+
+    CATEGORIES: ordered {key: description} of the outcomes, for the counts:
+    'runaway', then the constraints (the first violated one is the category),
+    then 'small' (feasible, not a hit) and 'hit'.
+    """
+    CATEGORIES = {'runaway': 'runaway (stopped)', 'small': 'feasible, not a hit', 'hit': 'hit'}
+    SCORE_LABEL = 'score'
+    TARGET_POPS = []   # populations shown first in the trial figures
+
+    def measures(self, rec):
+        raise NotImplementedError
+
+    def feasible(self, m):
+        return all(v <= 0 for v in m['violations'].values())
+
+    def hit(self, m):
+        return self.feasible(m)
+
+    def rank(self, m):
+        """ order of the hits in Scan.best_hits (largest first) """
+        return m['score']
+
+    def category(self, m):
+        """ first failed criterion """
+        if m['exploded']:
+            return 'runaway'
+        for key in self.CATEGORIES:
+            if m['violations'].get(key, 0) > 0:
+                return key
+        return 'hit' if self.hit(m) else 'small'
+
+    def describe(self, m, pops=None):
+        """ one-line summary of a trial (progress reports, Scan.show) """
+        return 'score %.3g' % m['score']
+
+    def trial_title(self, m, pop):
+        """ title of the V panel of `pop` in Scan.plot_trial """
+        return '%.1f Hz' % m.get('rate', {}).get(pop, np.nan)
+
+    def decorate_trial(self, ax, pop):
+        """ extra elements on the V panel of `pop` in Scan.plot_trial """
+
+    def summary_panel(self, fig, ax, T, sub):
+        """ panel B of Scan.summary (default: score histogram); sub: trial subsample """
+        ax.hist(T['score'][sub], bins=40, color='grey')
+        ax.set_xlabel(self.SCORE_LABEL)
+        ax.set_ylabel('trials')
+        ax.set_title('B. score', loc='left')
+
+
+# ------------------------------------------------------------------ #
+#    scan
+# ------------------------------------------------------------------ #
+
 class Scan:
 
-    def __init__(self, Model, prefix,
-                 target_pops=('L5Exc',),
-                 band=(3., 7.),             # Hz
-                 amp_min=8.,                # mV peak-to-peak (also the score cap)
-                 range_=4.,                 # parameters in [x/range_, x*range_]
-                 rate_max=None,             # {pop: Hz}
-                 v_floor=-85.,              # mV, 1st percentile of V
-                 bg='BgExc',                # afferent whose rate is varied (None: not varied)
+    def __init__(self, Model, prefix, params, criterion,
                  tstop=3000*ms,
                  t_transient=500*ms,
                  n_record=20,               # neurons whose V is recorded
-                 v_dt=1*ms,                 # sampling of V
+                 v_dt=1*ms,                 # sampling of V and of the population rates
                  max_rate=50*Hz,            # runaway networks are stopped (infeasible)
+                 axis_range=None,           # analysis axes: [ref/axis_range, ref*axis_range]
                  data=DATA):
         self.BASELINE = Model
         self.STUDY_PREFIX = prefix
-        self.TARGET_POPS = list(target_pops)
-        self.BAND = tuple(band)
-        self.AMP_MIN = amp_min
-        self.RANGE = range_
-        self.RATE_MAX = dict(rate_max or {})
-        self.V_FLOOR = v_floor
-        self.BG = bg
+        self.params = {p.name: p for p in params}
+        if len(self.params) != len(params):
+            raise ValueError('duplicate parameter names')
+        self.criterion = criterion
         self.TSTOP = tstop
         self.T_TRANSIENT = t_transient
         self.N_RECORD = n_record
         self.V_DT = v_dt
         self.MAX_RATE = max_rate
         self.DATA = pathlib.Path(data)
-        self.CATEGORIES = {
-            'runaway': 'runaway (>%g Hz, stopped)' % float(max_rate/Hz),
-            'rate': 'rate > RATE_MAX', 'vfloor': 'V below %g mV' % v_floor,
-            'band': 'peak outside %g-%g Hz' % self.BAND,
-            'small': 'amplitude < %g mV' % amp_min, 'hit': 'hit'}
+        # span of the analysis axes (default: largest |log(value/ref)| of the ranges)
+        self.RANGE = float(axis_range or np.exp(max(max(np.log(p.high/p.ref), np.log(p.ref/p.low))
+                                                    for p in params)))
 
     label = staticmethod(label)
+
+    @property
+    def CATEGORIES(self):
+        return self.criterion.CATEGORIES
 
     def study_name(self, sampler):
         return '%s-%s' % (self.STUDY_PREFIX, sampler)
@@ -133,47 +269,32 @@ class Scan:
     #    parameters
     # ------------------------------------------------------------------ #
 
-    def _n_pre(self, pop):
-        Model = self.BASELINE
-        group = 'populations' if pop in Model['populations'] else 'afferents'
-        return Model[group][pop]['N']
-
     def search_space(self):
         """ {name: (baseline, low, high, is_int)} """
-        Model, R = self.BASELINE, self.RANGE
-        space = {}
-        for (pre, post), proj in Model['projections'].items():
-            k = int(proj['indegree'])
-            space['K_%s_%s' % (pre, post)] = (
-                k, max(1, int(k/R)), max(2, min(int(k*R), self._n_pre(pre))), True)
-        if self.BG:
-            r = float(np.mean(Model['afferents'][self.BG]['rate']/Hz))
-            space['BG_rate'] = (r, r/R, r*R, False)
-        return space
+        return {n: (p.baseline, p.low, p.high, p.is_int) for n, p in self.params.items()}
 
     def baseline_params(self):
-        return {name: v[0] for name, v in self.search_space().items()}
+        """ the baseline values (clipped to the ranges), the first trial of a study """
+        return {n: (int if p.is_int else float)(np.clip(p.baseline, p.low, p.high))
+                for n, p in self.params.items()}
 
     def model_from_params(self, params):
         """ simulation-ready copy of the baseline with `params` applied """
         M = copy.deepcopy(self.BASELINE)
         M['tstop'] = self.TSTOP
-        for (pre, post), proj in M['projections'].items():
-            proj['indegree'] = int(params.get('K_%s_%s' % (pre, post), proj['indegree']))
-        if self.BG and 'BG_rate' in params:
-            nt = int(M['tstop']/M['dt'])
-            M['afferents'][self.BG]['rate'] = params['BG_rate']*Hz*np.ones(nt)
-        M['record'] = {pop: dict(spikes=True, rate=False, variables=['V'],
+        for name, value in params.items():
+            self.params[name].apply(M, value)
+        M['record'] = {pop: dict(spikes=True, rate=True, variables=['V'],
                                  record=self.N_RECORD, dt=self.V_DT)
                        for pop in M['populations']}
         return M
 
     # ------------------------------------------------------------------ #
-    #    simulation and measures
+    #    simulation
     # ------------------------------------------------------------------ #
 
     def simulate(self, M):
-        """ ({pop: V (n, T) in mV, clipped at VT}, {pop: rate in Hz}, exploded) """
+        """ record of the trial (dict, see Criterion) """
         from brian2.codegen.runtime.numpy_rt import NumpyCodeObject
         b2.start_scope()
         # the varied parameters would be frozen in the compiled code (one cython
@@ -202,74 +323,26 @@ class Scan:
 
         net.add(stop_runaway)
         net.run(M['tstop'])
-        V, rates = {}, {}
+        dt = float(self.V_DT/ms)
+        rec = dict(dt=dt, exploded=state['exploded'], t_transient=float(self.T_TRANSIENT/ms),
+                   V={}, rate={}, mean_rate={})
         for p in pops:
             VT = float(M['populations'][p]['params']['VT']/mV)
-            V[p] = np.minimum(np.array(net['%s_state' % p].V/mV), VT)
-            rates[p] = net['%s_spikes' % p].num_spikes/M['populations'][p]['N']/float(M['tstop']/b2.second)
-        return V, rates, state['exploded']
-
-    def _dt(self):
-        return float(self.V_DT/ms)
-
-    def _after_transient(self, V):
-        return V[:, int(float(self.T_TRANSIENT/ms)/self._dt()):]
-
-    def oscillation(self, V):
-        """ peak-to-peak amplitude (mV) in BAND and peak frequency (Hz) of mean V """
-        v = self._after_transient(V).mean(0)
-        fs = 1e3/self._dt()
-        if len(v) < 2*fs or not np.all(np.isfinite(v)) or v.std() == 0:
-            return 0., 0.  # stopped early (runaway), silent or corrupted
-        v = v-v.mean()
-        sos = butter(3, self.BAND, btype='band', fs=fs, output='sos')
-        amp = 2*np.median(np.abs(hilbert(sosfiltfilt(sos, v))))
-        f, P = welch(v, fs=fs, nperseg=min(len(v), int(2*fs)))
-        cond = (f >= 1) & (f <= 30)
-        return float(amp), float(f[cond][np.argmax(P[cond])])
-
-    def measures(self, V, rates, exploded):
-        """ per-population measures, constraint violations (feasible: <= 0), score """
-        BAND, TP = self.BAND, self.TARGET_POPS
-        m = dict(exploded=bool(exploded), amp={}, freq={}, rate={}, vlow={})
-        for p in V:
-            m['amp'][p], m['freq'][p] = self.oscillation(V[p])
-            m['rate'][p] = float(rates[p])
-            v = self._after_transient(V[p])
-            m['vlow'][p] = float(np.percentile(v, 1)) if v.size else 0.
-        if exploded:
-            m['violations'] = dict(band=1., rate=1., vfloor=1.)
-        else:
-            m['violations'] = dict(
-                band=max(max(BAND[0]-m['freq'][p], m['freq'][p]-BAND[1], 0) for p in TP),
-                rate=max(max(m['rate'][p]-self.RATE_MAX.get(p, np.inf), 0) for p in V),
-                vfloor=max(max(self.V_FLOOR-m['vlow'][p], 0) for p in V))
-        m['score'] = 0. if exploded else min(min(m['amp'][p] for p in TP), self.AMP_MIN)
-        return m
-
-    def feasible(self, m):
-        return all(v <= 0 for v in m['violations'].values())
-
-    def hit(self, m):
-        return self.feasible(m) and all(m['amp'][p] >= self.AMP_MIN for p in self.TARGET_POPS)
-
-    def category(self, m):
-        """ first failed criterion """
-        if m['exploded']:
-            return 'runaway'
-        for key in ['rate', 'vfloor', 'band']:
-            if m['violations'][key] > 0:
-                return key
-        return 'hit' if self.hit(m) else 'small'
+            rec['V'][p] = np.minimum(np.array(net['%s_state' % p].V/mV), VT)
+            rate = np.asarray(net['%s_rate' % p].rate/Hz)
+            n = max(1, int(round(dt/float(M['dt']/ms))))
+            rec['rate'][p] = rate[:len(rate)//n*n].reshape(-1, n).mean(1)
+            rec['mean_rate'][p] = net['%s_spikes' % p].num_spikes/M['populations'][p]['N']/float(M['tstop']/b2.second)
+        rec['t'] = np.arange(rec['V'][pops[0]].shape[1])*dt
+        return rec
 
     # ------------------------------------------------------------------ #
     #    optuna
     # ------------------------------------------------------------------ #
 
     def objective(self, trial):
-        params = {name: (trial.suggest_int if is_int else trial.suggest_float)(name, lo, hi, log=True)
-                  for name, (x, lo, hi, is_int) in self.search_space().items()}
-        m = self.measures(*self.simulate(self.model_from_params(params)))
+        params = {n: p.suggest(trial) for n, p in self.params.items()}
+        m = self.criterion.measures(self.simulate(self.model_from_params(params)))
         for key, val in m['violations'].items():
             trial.set_constraint(key, val)  # used by the TPE sampler
         trial.set_user_attr('m', m)
@@ -319,9 +392,9 @@ class Scan:
         m = trial.user_attrs.get('m')
         if m is None:
             return
-        amp = ', '.join('%s %.1fmV@%.1fHz' % (p, m['amp'][p], m['freq'][p]) for p in self.TARGET_POPS)
         print('%s %s trial %6i  %s  [%s]' % (time.strftime('%H:%M:%S'), study.study_name,
-                                             trial.number, amp, self.category(m)), flush=True)
+                                             trial.number, self.criterion.describe(m),
+                                             self.criterion.category(m)), flush=True)
 
     def _worker(self, name, sampler, n_trials, hours, worker):
         optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -352,6 +425,8 @@ class Scan:
         print('%s study "%s", %i workers, %s' % (
             time.strftime('%Y-%m-%d %H:%M:%S'), name, workers,
             '%g hours' % hours if hours else '%i trials' % n_trials), flush=True)
+        print('varied: ' + ', '.join('%s [%g, %g]' % (n, p.low, p.high)
+                                     for n, p in self.params.items()), flush=True)
         self._use_cache(name)  # compile once, before the workers start
         t0 = time.time()
         self.simulate(self.model_from_params(self.baseline_params()))
@@ -360,7 +435,8 @@ class Scan:
             per_worker = [None]*workers
         else:
             per_worker = [n_trials//workers+(i < n_trials % workers) for i in range(workers)]
-        # the Scan (settings and baseline model) is pickled into the spawned workers
+        # the Scan (settings, parameters, criterion, baseline model) is pickled
+        # into the spawned workers
         procs = [mp.get_context('spawn').Process(target=self._worker, args=(name, sampler, n, hours, i))
                  for i, n in enumerate(per_worker) if n != 0]
         for p in procs:
@@ -376,8 +452,8 @@ class Scan:
     def load_table(self, name):
         """
         completed trials as arrays:
-            id, names, X (params / baseline), m, hit, feasible, score, category,
-            <amp|freq|rate|vlow>_<pop>
+            id, names, X (params / ref), m, hit, feasible, score, category, rank,
+            <measure>_<pop> (the per-population measures of the criterion)
         """
         trials, ids = [], []
         for prefix, study in self.shards(name):
@@ -385,23 +461,28 @@ class Scan:
                 if 'm' in t.user_attrs:
                     trials.append(t)
                     ids.append('%s%i' % (prefix, t.number))
-        base = self.baseline_params()
-        names = list(base)
+        names = list(self.params)
+        ref = {n: p.ref for n, p in self.params.items()}
+        c = self.criterion
         M = [t.user_attrs['m'] for t in trials]
         T = dict(id=np.array(ids), names=names,
-                 X=np.array([[t.params[n]/base[n] for n in names] for t in trials]).reshape(-1, len(names)),
+                 X=np.array([[t.params[n]/ref[n] for n in names] for t in trials]).reshape(-1, len(names)),
                  m=M,
-                 hit=np.array([self.hit(m) for m in M], dtype=bool),
-                 feasible=np.array([self.feasible(m) for m in M], dtype=bool),
+                 hit=np.array([c.hit(m) for m in M], dtype=bool),
+                 feasible=np.array([c.feasible(m) for m in M], dtype=bool),
                  score=np.array([m['score'] for m in M]),
-                 category=np.array([self.category(m) for m in M]))
-        for key in ['amp', 'freq', 'rate', 'vlow']:
-            for p in self.BASELINE['populations']:
-                T['%s_%s' % (key, p)] = np.array([m[key][p] for m in M])
+                 rank=np.array([c.rank(m) for m in M]),
+                 category=np.array([c.category(m) for m in M]))
+        pops = list(self.BASELINE['populations'])
+        keys = [k for k, v in (M[0].items() if M else [])
+                if isinstance(v, dict) and k != 'violations' and set(v) <= set(pops)]
+        for key in keys:
+            for p in pops:
+                T['%s_%s' % (key, p)] = np.array([m[key].get(p, np.nan) for m in M], dtype=float)
         return T
 
     def _bins(self, nbins):
-        """ bins of log(value / baseline) """
+        """ bins of log(value / ref) """
         return np.linspace(-np.log(self.RANGE), np.log(self.RANGE), nbins+1)
 
     @staticmethod
@@ -437,21 +518,20 @@ class Scan:
 
     @staticmethod
     def hit_ranges(T):
-        """ 5-95% range of the hits, in units of the baseline value """
+        """ 5-95% range of the hits, in units of the reference value """
         X = T['X'][T['hit']]
         return {n: tuple(np.percentile(X[:, k], [5, 95])) for k, n in enumerate(T['names'])}
 
     def best_hits(self, name, n=5, T=None):
-        """ ids of the n hits with the largest amplitude """
+        """ ids of the n hits ranked first by the criterion (Criterion.rank) """
         T = self.load_table(name) if T is None else T
-        amp = np.min([T['amp_%s' % p] for p in self.TARGET_POPS], axis=0)
-        order = np.argsort(-np.where(T['hit'], amp, -1))
+        order = np.argsort(-np.where(T['hit'], T['rank'], -np.inf), kind='stable')
         return list(T['id'][order[:min(n, T['hit'].sum())]])
 
     @staticmethod
     def select(T, where, tol=1.15):
         """
-        the trials whose parameters lie in given ranges (in units of the baseline value)
+        the trials whose parameters lie in given ranges (in units of the reference value)
 
         where: {name: (lo, hi)} or {name: x}, a single value x meaning [x/tol, x*tol]
                e.g. {'BG_rate': 0.5} or {'BG_rate': (0.4, 0.6), 'K_L5Exc_L5Exc': (1, 4)}
@@ -479,13 +559,12 @@ class Scan:
             print('   %-28s %6i  (%4.1f%%)' % (text, k, 100*k/max(n, 1)))
         if not T['hit'].any():
             return
-        print('\nlargest hits:')
+        print('\nbest hits:')
+        pops = list(self.BASELINE['populations'])
         for i in self.best_hits(name, n_best, T):
             m = T['m'][list(T['id']).index(i)]
-            print('   trial %-10s ' % i + ', '.join(
-                '%s %.1fmV@%.1fHz %.1fHz' % (p, m['amp'][p], m['freq'][p], m['rate'][p])
-                for p in self.BASELINE['populations']))
-        print('\nparameter ranges of the hits (5-95%, x baseline):')
+            print('   trial %-10s %s' % (i, self.criterion.describe(m, pops)))
+        print('\nparameter ranges of the hits (5-95%, x reference):')
         for k, (lo, hi) in self.hit_ranges(T).items():
             print('   %-24s x%.2f - x%.2f' % (k, lo, hi))
 
@@ -512,19 +591,19 @@ class Scan:
     def _log_ticks(self, ax, axis='x', values=None, labels=True):
         values = (1/self.RANGE, 1, self.RANGE) if values is None else values
         set_ticks = ax.set_xticks if axis == 'x' else ax.set_yticks
-        set_ticks(np.log(values), [('/%g' % (1/v)) if v < 1 else ('×%g' % v) for v in values]
+        set_ticks(np.log(values), [('/%.2g' % (1/v)) if v < 1 else ('×%.2g' % v) for v in values]
                   if labels else [])
 
     def summary(self, name, filename=None, max_points=20000, T=None):
         """
         A. outcome of the trials (first failed criterion)
-        B. amplitude vs peak frequency of TARGET_POPS[0] (physiological trials)
+        B. criterion-specific panel (Criterion.summary_panel)
         C. P(hit) along each parameter (sorted by influence)
         D. P(hit) in the plane of the two most influential parameters
         """
         plt = self._pyplot(filename)
         T = self.load_table(name) if T is None else T
-        n, pop, R = len(T['hit']), self.TARGET_POPS[0], self.RANGE
+        n, R = len(T['hit']), self.RANGE
         sub = np.random.default_rng(0).permutation(n)[:max_points]
         bins = self._bins(12)
         ticks = [1/R, 1/np.sqrt(R), 1, np.sqrt(R), R]
@@ -534,8 +613,10 @@ class Scan:
 
         ax = fig.add_subplot(gs[0, 0])
         counts = [(T['category'] == c).sum() for c in self.CATEGORIES]
+        colors = {'runaway': 'tab:orange', 'small': 'grey', 'hit': 'tab:red'}
+        others = iter(['tab:purple', 'tab:brown', 'tab:blue', 'tab:olive', 'tab:cyan', 'tab:pink'])
         ax.barh(range(len(counts)), counts,
-                color=['tab:orange', 'tab:purple', 'tab:brown', 'tab:blue', 'grey', 'tab:red'])
+                color=[colors.get(c) or next(others, 'tab:gray') for c in self.CATEGORIES])
         ax.set_yticks(range(len(counts)), list(self.CATEGORIES.values()))
         for i, c in enumerate(counts):
             ax.text(c, i, ' %.1f%%' % (100*c/max(n, 1)), va='center')
@@ -546,17 +627,7 @@ class Scan:
         ax.set_title('A. %i trials, %i hits' % (n, T['hit'].sum()), loc='left')
         fig.suptitle(name, x=0.01, ha='left')
 
-        ax = fig.add_subplot(gs[0, 1])
-        s = sub[np.isin(T['category'][sub], ['band', 'small', 'hit'])]
-        ax.axvspan(*self.BAND, color='tab:red', alpha=0.1)
-        ax.axhline(self.AMP_MIN, color='tab:red', ls=':', lw=1)
-        sc = ax.scatter(T['freq_%s' % pop][s], T['amp_%s' % pop][s],
-                        c=np.log10(T['rate_%s' % pop][s]+0.01), s=1, cmap='viridis',
-                        vmin=-1, vmax=np.log10(self.RATE_MAX.get(pop, 50)), rasterized=True)
-        fig.colorbar(sc, ax=ax, label='log10 %s rate (Hz)' % pop)
-        ax.set_xlabel('%s peak frequency (Hz)' % pop)
-        ax.set_ylabel('%s %g-%g Hz amplitude (mV pk-pk)' % ((pop,)+self.BAND))
-        ax.set_title('B. physiological trials', loc='left')
+        self.criterion.summary_panel(fig, fig.add_subplot(gs[0, 1]), T, sub)
 
         ax = fig.add_subplot(gs[1, 0:2])
         order = self.influence_order(T)
@@ -568,21 +639,23 @@ class Scan:
         self._log_ticks(ax, 'x', ticks)
         ax.axvline(0, color='w', lw=0.5)
         fig.colorbar(im, ax=ax, label='P(hit)')
-        ax.set_xlabel('value / baseline value')
+        ax.set_xlabel('value / reference value')
         ax.set_title('C. hit probability along each parameter (sorted by influence)', loc='left')
 
         ax = fig.add_subplot(gs[:, 2])
-        k1, k2 = order[:2]
-        im = ax.imshow(self.binned_mean_2d(T, k1, k2, T['hit'].astype(float), bins).T, origin='lower',
-                       cmap='magma', extent=[bins[0], bins[-1], bins[0], bins[-1]], aspect='equal',
-                       vmin=0, vmax=pmax)
-        ax.plot(0, 0, '+', color='w', ms=6)
-        self._log_ticks(ax, 'x', ticks)
-        self._log_ticks(ax, 'y', ticks)
-        ax.set_xlabel(label(T['names'][k1]))
-        ax.set_ylabel(label(T['names'][k2]))
-        ax.set_title('D. P(hit), scale of C\n+: baseline, blank: no trial',
-                     loc='left')
+        if len(order) > 1:
+            k1, k2 = order[:2]
+            im = ax.imshow(self.binned_mean_2d(T, k1, k2, T['hit'].astype(float), bins).T,
+                           origin='lower', cmap='magma', extent=[bins[0], bins[-1], bins[0], bins[-1]],
+                           aspect='equal', vmin=0, vmax=pmax)
+            ax.plot(0, 0, '+', color='w', ms=6)
+            self._log_ticks(ax, 'x', ticks)
+            self._log_ticks(ax, 'y', ticks)
+            ax.set_xlabel(label(T['names'][k1]))
+            ax.set_ylabel(label(T['names'][k2]))
+            ax.set_title('D. P(hit), scale of C\n+: reference, blank: no trial', loc='left')
+        else:
+            ax.axis('off')
 
         self._finish(plt, fig, filename, 'summary')
         return fig
@@ -597,10 +670,9 @@ class Scan:
         params        : parameter names (default: the n parameters along which
                         the mean score varies most)
         feasible_only : score of the infeasible trials set to 0
-        vmax          : top of the color scale (default: highest 2D bin mean;
-                        AMP_MIN for the absolute scale)
+        vmax          : top of the color scale (default: highest 2D bin mean)
         where         : only the trials with parameters in these ranges, see `select`,
-                        e.g. {'BG_rate': 0.5} (x0.5 of the baseline, +/- factor tol);
+                        e.g. {'BG_rate': 0.5} (x0.5 of the reference, +/- factor tol);
                         the conditioned parameters are not shown
         """
         plt = self._pyplot(filename)
@@ -658,10 +730,10 @@ class Scan:
         # colorbar and title in the empty upper triangle
         if im is not None:
             fig.colorbar(im, cax=fig.add_axes([0.55, 0.80, 0.35, 0.02]), orientation='horizontal',
-                         label='mean score: %s amplitude (mV), capped at %g%s' % (
-                             '/'.join(self.TARGET_POPS), self.AMP_MIN,
+                         label='mean score: %s%s' % (
+                             self.criterion.SCORE_LABEL,
                              ',\n0 if infeasible (constraints violated)' if feasible_only else ''))
-        fig.text(0.55, 0.88, '%s\nscore on the 2D subspaces%s\n%i trials, +: baseline, blank: not sampled'
+        fig.text(0.55, 0.88, '%s\nscore on the 2D subspaces%s\n%i trials, +: reference, blank: not sampled'
                  % (name, '\n'+self.where_text(where, tol) if where else '', len(score)),
                  va='bottom')
         self._finish(plt, fig, filename, 'projections')
@@ -670,19 +742,19 @@ class Scan:
     def plot_trial(self, name, trial_id, filename=None):
         """ re-run a trial and plot V (3 neurons in grey, population mean in the foreground color) """
         plt = self._pyplot(filename)
-        V, rates, _ = self.simulate(self.model_from_params(self.get_trial(name, trial_id).params))
-        t = np.arange(V[self.TARGET_POPS[0]].shape[1])*self._dt()
+        rec = self.simulate(self.model_from_params(self.get_trial(name, trial_id).params))
+        m = self.criterion.measures(rec)
         fg = _fg()
-        fig, AX = plt.subplots(len(V), 1, figsize=_figsize(5, 1.2*len(V)), sharex=True, squeeze=False)
+        pops = list(self.criterion.TARGET_POPS) + [p for p in rec['V'] if p not in self.criterion.TARGET_POPS]
+        fig, AX = plt.subplots(len(pops), 1, figsize=_figsize(5, 1.2*len(pops)), sharex=True, squeeze=False)
         AX = AX[:, 0]
-        for ax, (p, v) in zip(AX, V.items()):
-            amp, f = self.oscillation(v)
-            ax.plot(t, v[:3].T, lw=0.3, color='grey')
-            ax.plot(t, v.mean(0), color=fg)
-            ax.axhline(self.V_FLOOR, color='tab:red', ls=':', lw=0.5)
+        for ax, p in zip(AX, pops):
+            v = rec['V'][p]
+            ax.plot(rec['t'], v[:3].T, lw=0.3, color='grey')
+            ax.plot(rec['t'], v.mean(0), color=fg)
+            self.criterion.decorate_trial(ax, p)
             ax.set_ylabel('%s\nV (mV)' % p)
-            ax.set_title('%.1f mV pk-pk @ %.1f Hz, %.1f Hz' % (amp, f, rates[p]),
-                         loc='right')
+            ax.set_title(self.criterion.trial_title(m, p), loc='right')
         AX[-1].set_xlabel('time (ms)')
         fig.suptitle('%s, trial %s' % (name, trial_id))
         fig.tight_layout()

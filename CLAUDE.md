@@ -4,7 +4,7 @@
 
 A thalamo-cortical spiking network (brian2, via the `snd` package) whose regime is modulated:
 
-1. `circuits/oscill`: find a slow-oscillation regime (L5Exc membrane potential oscillating at 2-7 Hz, > 8 mV peak-to-peak, physiological rates) with Optuna scans of the indegrees and of the background rate.
+1. `circuits/oscill`: find a slow-oscillation regime with Optuna scans of the indegrees and of the background rate. Up to v4: L5Exc membrane potential oscillating at 2-7 Hz, > 8 mV peak-to-peak, physiological rates (this gave bursts: the population fires all at once). From v5: a sustained oscillation near 3 Hz with a drifting phase, i.e. a steady 2-4 Hz wavelet envelope of the L5Exc mean V and rate, with fluctuations mostly in the band.
 2. `circuits/desynch` (next step, in progress): start from the oscill regime and desynchronize it with an external modulatory drive `ModExc`.
 3. `integration/`: responses of the oscillating network to inputs (e.g. `spike_packet.py`, a spike packet onto TcExc).
 
@@ -25,10 +25,11 @@ uv sync                                            # Python 3.14 (.python-versio
 
 - `spiking_network_dynamics/` (submodule, package `snd`, remote github.com/yzerlaut/spiking_network_dynamics): the simulation core. It has its own `CLAUDE.md`; changes there are committed and pushed in the submodule first.
 - `prelim/snd_utils.py`: helpers on top of `snd`: `time_array`, `simulation(Model, with_Vm=3)`, `activity_plots(data)`, `population_rate`, `load`. Not a package: scripts put `prelim/` on `sys.path` themselves.
-- `src/statemod_network/`: the package. `__init__.py`: `set_style('dark')`, `save_fig`, `notes_dir`. `scan.py`: the generic Optuna scan (`Scan` class), see below.
+- `src/statemod_network/`: the package. `__init__.py`: `set_style('dark')`, `save_fig`, `notes_dir`. `scan.py`: the generic Optuna scan (`Scan`, `Criterion`, parameters `Indegree`/`AfferentRate`), see below. `wavelet.py`: Morlet wavelet transform `my_cwt` (normalized: the modulus of A·cos is ~A), `envelope_condition`.
 - `circuits/oscill/`
   - `baseline.py`: the network (a nested `snd` model dict `Model`). Runnable as a script or as an interactive notebook (`# %%` cells).
-  - `optuna_scan.py`: configures a `Scan` for this circuit (study prefix, target, criteria) and exposes its CLI.
+  - `optuna_scan.py`: this circuit's scan: the varied parameters, the criteria, the study prefix, and the CLI. `scan` = `slow-oscill-v5` with `EnvelopeCriterion` (tstop 6 s: the wavelet edges take ~1 s at each end); `scan_v4` = `slow-oscill-v4` with `OscillCriterion`, kept to analyze v3/v4 (`scan_v4.STUDY_PREFIX = 'slow-oscill-v3'`).
+  - `envelope.py`: wavelet envelope (2-4 Hz) of the L5Exc mean V and rate of `output.py`, with the condition mean ± s.d. of the envelope in an interval and √2·s.d.(signal)/mean(envelope) below a cap (sustained oscillation vs bursts).
   - `optuna_results.ipynb`: analysis of a study (summary, parallel coordinates of the hits, score projections, traces of a trial). Its last cell exports a trial as `output.py`.
   - `output.py`: a copy of `baseline.py` with the indegrees and the background rate of the chosen trial (currently `slow-oscill-v3-tpe`, trial 6660). Tracked: it is the input of the next steps.
 - `circuits/desynch/baseline.py`: loads `circuits/oscill/output.py` by its path (`importlib`, not `import output`), deep-copies its `Model` and adds the afferent `ModExc` (same N, channel and weight as `BgExc`) onto every population with `indegree=0`, at rate `MOD_rate` (= `BG_rate` for now). Re-exporting a trial into `oscill/output.py` changes this baseline too.
@@ -52,7 +53,12 @@ Model = {'dt': 0.1*ms, 'tstop': 4000*ms, 'seed': 3,
 
 ## Optuna scans (`src/statemod_network/scan.py`)
 
-Parameters: `K_<pre>_<post>` (each projection's indegree) and `BG_rate`, log-uniform in [x/RANGE, x*RANGE] around the baseline. Weights stay fixed. Each trial simulates `tstop` (3 s), drops the transient, and stores its measures in the trial user attribute `m`: amplitude and peak frequency of the band-passed mean V, rates, 1st percentile of V, and the constraint violations.
+The generic part (`scan.py`) simulates, runs Optuna, stores and analyzes. Each circuit's `optuna_scan.py` gives `Scan(Model, prefix, params, criterion, ...)`:
+
+- `params`: the varied parameters, every other parameter stays at its baseline value. `Indegree(Model, pre, post)` -> `K_<pre>_<post>`, `AfferentRate(Model, aff, name=...)` -> `<aff>_rate` (oscill uses `name='BG_rate'`), `all_indegrees(Model, exclude=...)`. Log-uniform in [x/range_, x*range_] around the baseline x, or explicit `low`/`high` (needed for a baseline of 0, e.g. the `ModExc` projections of desynch). New kinds of parameters subclass `Param` with an `apply(M, value)` method (a class, not a closure: the scan is pickled into the spawned workers).
+- `criterion`: a `Criterion` subclass defined in the circuit. `measures(rec)` returns a dict with `exploded`, `violations` (feasible when all <= 0), `score`, and per-population measures (`{pop: value}`, they become the `<measure>_<pop>` columns of `load_table`). `rec` holds V (clipped at VT), the population rates (binned at `v_dt`), the mean rates, `exploded`, `t_transient`. Overridable: `hit`, `rank` (order of `best_hits`), `CATEGORIES`, `describe`, `trial_title`, `summary_panel` (panel B of `summary`).
+
+Each trial simulates `tstop` (3 s) and stores the criterion's measures in the trial user attribute `m`. In the analysis, parameters are relative to their reference value (the baseline, or the center of [low, high] for a baseline of 0).
 
 ```bash
 uv run circuits/oscill/optuna_scan.py run --hours 4 --sampler tpe --workers 36
@@ -63,7 +69,6 @@ uv run circuits/oscill/optuna_scan.py show | summary --save | projections --save
 - Samplers: `qmc` (Sobol, unbiased map) writes one journal per worker, `data/optuna/<study>/wNN.journal`, with trial ids `'wNN:number'`. `tpe` (adaptive) writes one shared journal, `data/optuna/<study>.journal`, with numeric trial ids. Study name = `<prefix>-<sampler>`, e.g. `slow-oscill-v3-tpe`.
 - `data/optuna/<study>/cython-cache/` holds the compiled code of the workers: machine-specific, never copy it between computers.
 - **Bump the prefix (`-v4`, ...) whenever `baseline.py` or the criteria in `optuna_scan.py` change.** Hits and feasibility are read from the violations stored when each trial ran, while the analysis expresses parameters relative to the *current* baseline. Continuing a study after such a change mixes incompatible trials.
-- Known limit: a baseline indegree of 0 (the `ModExc` projections of desynch) gives a search range [1, ...] that excludes its own baseline value. Scanning `ModExc` needs its own handling in `search_space`.
 
 ## Laptop / server workflow
 
