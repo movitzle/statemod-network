@@ -278,10 +278,14 @@ class EnvelopeCriterion(Criterion):
         ax.set_title('B. physiological trials (red: targets)', loc='left')
 
 
-RANGE = 4.   # parameters in [x/RANGE, x*RANGE] around the baseline value x
+RANGE = 6.   # parameters in [x/RANGE, x*RANGE] around the baseline value x
 
 # varied: all the indegrees and the BgExc rate (the weights stay fixed)
-params = all_indegrees(Model, range_=RANGE) + [AfferentRate(Model, 'BgExc', range_=RANGE, name='BG_rate')]
+def make_params(range_):
+    return all_indegrees(Model, range_=range_) + [AfferentRate(Model, 'BgExc', range_=range_, name='BG_rate')]
+
+
+params = make_params(RANGE)
 RATE_MAX = {'TcExc': 10., 'ReInh': 10., 'L5Exc': 5., 'L5Inh': 10.}  # Hz
 
 criterion = EnvelopeCriterion(
@@ -304,9 +308,10 @@ criterion_v4 = OscillCriterion(
     rate_max=RATE_MAX,
     v_floor=-85.)           # mV, 1st percentile of V
 
-scan_v4 = Scan(Model, 'slow-oscill-v4', params, criterion_v4,
+RANGE_V4 = 4.   # range of the v3 and v4 studies
+scan_v4 = Scan(Model, 'slow-oscill-v4', make_params(RANGE_V4), criterion_v4,
             tstop=3000*ms, t_transient=500*ms,
-            n_record=20, v_dt=1*ms, max_rate=50*Hz, axis_range=RANGE)
+            n_record=20, v_dt=1*ms, max_rate=50*Hz, axis_range=RANGE_V4)
 
 if __name__ == '__main__':
     scan.cli(__doc__)
