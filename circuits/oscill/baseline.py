@@ -34,10 +34,10 @@ Model = {
     'populations': {
         # Thalamo-Cortical population (Exc)
         'TcExc': dict(N=200, kind='AdExp',
-                      params=dict(CELL, a=60*nS, b=70*pA, tauw=200*ms)),
+                      params=dict(CELL, a=60*nS, b=70*pA, tauw=400*ms)),
         # Layer 5 cortical population (Exc)
         'L5Exc': dict(N=2000, kind='AdExp',
-                      params=dict(CELL, a=0*nS, b=100*pA, tauw=200*ms)),
+                      params=dict(CELL, a=0*nS, b=100*pA, tauw=400*ms)),
         # Layer 5 cortical population (Inh)
         'L5Inh': dict(N=400, kind='EIF', params=dict(CELL)),
     },

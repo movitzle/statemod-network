@@ -25,13 +25,13 @@ import sys, pathlib
 
 import numpy as np
 from scipy.signal import butter, sosfiltfilt, hilbert, welch
-from brian2 import ms, Hz
+from brian2 import ms, Hz, nS, pA
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / 'prelim'))  # snd_utils, used by baseline.py
 from baseline import Model
-from statemod_network.scan import Scan, Criterion, AfferentRate, all_indegrees
+from statemod_network.scan import Scan, Criterion, AfferentRate, CellParam, all_indegrees
 from statemod_network.wavelet import band_envelope, edge_duration, envelope_condition
 
 
@@ -289,9 +289,15 @@ class EnvelopeCriterion(Criterion):
 
 RANGE = 6.   # parameters in [x/RANGE, x*RANGE] around the baseline value x
 
-# varied: all the indegrees and the BgExc rate (the weights stay fixed)
-def make_params(range_):
-    return all_indegrees(Model, range_=range_) + [AfferentRate(Model, 'BgExc', range_=range_, name='BG_rate')]
+# varied: all the indegrees and the BgExc rate (the weights stay fixed),
+# and from v7 the adaptation a, b of TcExc and b of L5Exc
+def make_params(range_, adaptation=True):
+    params = all_indegrees(Model, range_=range_) + [AfferentRate(Model, 'BgExc', range_=range_, name='BG_rate')]
+    if adaptation:
+        params += [CellParam(Model, 'TcExc', 'a', nS, range_=range_),
+                   CellParam(Model, 'TcExc', 'b', pA, range_=range_),
+                   CellParam(Model, 'L5Exc', 'b', pA, range_=range_)]
+    return params
 
 
 params = make_params(RANGE)
@@ -306,7 +312,7 @@ criterion = EnvelopeCriterion(
     v_floor=-85.)                                 # mV, 1st percentile of V
 
 # 6 s: ~4 s analyzed once the transient and the edges of the wavelets (~1 s each) are removed
-scan = Scan(Model, 'slow-oscill-v6', params, criterion,
+scan = Scan(Model, 'slow-oscill-v7', params, criterion,
             tstop=6000*ms, t_transient=500*ms,
             n_record=20, v_dt=1*ms, max_rate=50*Hz, axis_range=RANGE)
 
@@ -318,7 +324,7 @@ criterion_v4 = OscillCriterion(
     v_floor=-85.)           # mV, 1st percentile of V
 
 RANGE_V4 = 4.   # range of the v3 and v4 studies
-scan_v4 = Scan(Model, 'slow-oscill-v4', make_params(RANGE_V4), criterion_v4,
+scan_v4 = Scan(Model, 'slow-oscill-v4', make_params(RANGE_V4, adaptation=False), criterion_v4,
             tstop=3000*ms, t_transient=500*ms,
             n_record=20, v_dt=1*ms, max_rate=50*Hz, axis_range=RANGE_V4)
 

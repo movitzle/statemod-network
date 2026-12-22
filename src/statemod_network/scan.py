@@ -19,6 +19,7 @@ Parameters (`Param` objects): log-uniform in [low, high]; every parameter of
 the model that is not in the list stays at its baseline value.
     Indegree(Model, pre, post)    -> 'K_<pre>_<post>' (integer, capped at N_pre)
     AfferentRate(Model, aff)      -> '<aff>_rate' (Hz, constant in time)
+    CellParam(Model, pop, key, unit) -> '<key>_<pop>' (e.g. 'b_L5Exc' in pA)
     default range: [x/range_, x*range_] around the baseline value x; a baseline
     of 0 (e.g. a projection switched off) needs explicit `low` and `high`.
 In the analysis a parameter is expressed relative to its reference value: the
@@ -27,7 +28,8 @@ baseline value (or the geometric center of [low, high] when the baseline is 0).
 Each trial simulates `tstop`, records V (N_RECORD neurons per population,
 clipped at VT, sampled every V_DT) and the population rates, and passes this
 record to the criterion; its measures are stored in the trial user attribute
-'m'. Runaway networks (mean rate > MAX_RATE) are stopped early.
+'m'. Runaway networks (mean rate > MAX_RATE over 100 ms, checked after
+t_transient) are stopped early.
 
 Samplers:
     qmc : scrambled Sobol sequence, an unbiased map of the space. One study per
@@ -149,6 +151,20 @@ class AfferentRate(Param):
 
     def apply(self, M, value):
         M['afferents'][self.afferent]['rate'] = value*Hz*np.ones(int(M['tstop']/M['dt']))
+
+
+class CellParam(Param):
+    """ membrane parameter `key` of the population `pop` (e.g. a, b), '<key>_<pop>', in `unit` """
+
+    def __init__(self, Model, pop, key, unit, range_=4., low=None, high=None, name=None):
+        x = float(Model['populations'][pop]['params'][key]/unit)
+        super().__init__(name or '%s_%s' % (key, pop), x,
+                         x/range_ if low is None else low,
+                         x*range_ if high is None else high)
+        self.pop, self.key, self.unit = pop, key, unit
+
+    def apply(self, M, value):
+        M['populations'][self.pop]['params'][self.key] = value*self.unit
 
 
 def all_indegrees(Model, range_=4., exclude=()):
@@ -311,12 +327,14 @@ class Scan:
         pops = list(M['populations'])
         Ntot = sum(M['populations'][p]['N'] for p in pops)
         state = dict(last=0, exploded=False)
-        max_rate = self.MAX_RATE
+        max_rate, t_check = self.MAX_RATE, self.T_TRANSIENT+100*ms
 
+        # mean rate over the last 100 ms, checked once the transient is over (a
+        # synchronous burst at the start, from the initial conditions, is not a runaway)
         @b2.network_operation(dt=100*ms)
         def stop_runaway(t):
             n = sum(net['%s_spikes' % p].num_spikes for p in pops)
-            if (n-state['last'])/Ntot/(100*ms) > max_rate:
+            if t >= t_check and (n-state['last'])/Ntot/(100*ms) > max_rate:
                 state['exploded'] = True
                 net.stop()
             state['last'] = n
