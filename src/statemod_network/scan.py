@@ -410,9 +410,11 @@ class Scan:
         else:
             study = optuna.load_study(study_name=name, storage=self.storage(name),
                                       sampler=self.make_sampler(sampler, worker))
+        # an error in a trial is logged (with its traceback) and the trial marked
+        # FAIL (left out of the analysis), the worker goes on
         study.optimize(self.objective, n_trials=n_trials,
                        timeout=None if hours is None else 3600*hours,
-                       callbacks=[self._report])
+                       callbacks=[self._report], catch=(Exception,))
 
     def run(self, sampler, n_trials, hours, workers):
         import multiprocessing as mp

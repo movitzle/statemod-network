@@ -28,12 +28,12 @@ uv sync                                            # Python 3.14 (.python-versio
 - `src/statemod_network/`: the package. `__init__.py`: `set_style('dark')`, `save_fig`, `notes_dir`. `scan.py`: the generic Optuna scan (`Scan`, `Criterion`, parameters `Indegree`/`AfferentRate`), see below. `wavelet.py`: Morlet wavelet transform `my_cwt` (normalized: the modulus of A·cos is ~A), `envelope_condition`.
 - `circuits/oscill/`
   - `baseline.py`: the network (a nested `snd` model dict `Model`). Runnable as a script or as an interactive notebook (`# %%` cells).
-  - `optuna_scan.py`: this circuit's scan: the varied parameters, the criteria, the study prefix, and the CLI. `scan` = `slow-oscill-v5` with `EnvelopeCriterion` (tstop 6 s: the wavelet edges take ~1 s at each end; parameters in x1/6-x6); `scan_v4` = `slow-oscill-v4` with `OscillCriterion`, kept to analyze v3/v4 (`scan_v4.STUDY_PREFIX = 'slow-oscill-v3'`).
+  - `optuna_scan.py`: this circuit's scan: the varied parameters, the criteria, the study prefix, and the CLI. `scan` = `slow-oscill-v6` with `EnvelopeCriterion` (v5 was aborted: its violations drove TPE into silent networks; while no trial is feasible TPE ranks trials by the sum of their violations, so keep violations on comparable scales with the worst outcomes largest) (tstop 6 s: the wavelet edges take ~1 s at each end; parameters in x1/6-x6); `scan_v4` = `slow-oscill-v4` with `OscillCriterion`, kept to analyze v3/v4 (`scan_v4.STUDY_PREFIX = 'slow-oscill-v3'`).
   - `envelope.py`: wavelet envelope (2-4 Hz) of the L5Exc mean V and rate of `output.py`, with the condition mean ± s.d. of the envelope in an interval and √2·s.d.(signal)/mean(envelope) below a cap (sustained oscillation vs bursts).
   - `optuna_results.ipynb`: analysis of a study (summary, parallel coordinates of the hits, score projections, traces of a trial). Its last cell exports a trial as `output.py`.
   - `output.py`: a copy of `baseline.py` with the indegrees and the background rate of the chosen trial (currently `slow-oscill-v3-tpe`, trial 6660). Tracked: it is the input of the next steps.
 - `circuits/desynch/baseline.py`: loads `circuits/oscill/output.py` by its path (`importlib`, not `import output`), deep-copies its `Model` and adds the afferent `ModExc` (same N, channel and weight as `BgExc`) onto every population with `indegree=0`, at rate `MOD_rate` (= `BG_rate` for now). Re-exporting a trial into `oscill/output.py` changes this baseline too.
-- `run.sh`: the long server scan (`slow-oscill-v5-tpe`, 96 h, 36 workers), to run inside `screen`; logs to `data/optuna/slow-oscill-v5-tpe.log`.
+- `run.sh`: the long server scan (`slow-oscill-v6-tpe`, 96 h, 36 workers), to run inside `screen`; logs to `data/optuna/slow-oscill-v6-tpe.log`.
 - `data/`: simulation outputs, not in git (`data/optuna/` is gitignored, the rest is left untracked).
 
 ## Model format

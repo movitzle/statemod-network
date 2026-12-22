@@ -2,7 +2,8 @@
 Optuna search for the slow-oscillation regime of the `baseline.py` network,
 varying the indegrees K_<pre>_<post> and the BgExc rate (weights fixed).
 
-`scan` (slow-oscill-v5, criterion `EnvelopeCriterion`): a sustained L5Exc
+`scan` (slow-oscill-v6, criterion `EnvelopeCriterion`; v5 was aborted: its
+violations drove TPE into silent networks): a sustained L5Exc
 oscillation near 3 Hz, whose phase may drift, rather than bursts: the 2-4 Hz
 wavelet envelope of the L5Exc mean V and rate stays within an interval, the
 fluctuations of both are mostly in the band, rates below RATE_MAX, V above
@@ -142,9 +143,10 @@ class EnvelopeCriterion(Criterion):
     Signals (per population): the mean V (V clipped at VT) and the population
     rate, sampled every v_dt. Envelope: max over BAND of the modulus of the
     normalized Morlet transform (statemod_network.wavelet; ~A for A*cos).
-    Statistics over the trace minus the transient and minus the truncated
-    wavelets at both ends (edge_duration(BAND[0]), ~1 s at 2 Hz): tstop must
-    leave several cycles.
+    The transform starts after the transient (which would leak into the analysis
+    through the wavelets' tails); the statistics leave out the truncated wavelets
+    at both ends (edge_duration(BAND[0]), ~1 s at 2 Hz): tstop must leave
+    several cycles.
 
     Measures (per population):
         env_<s>, env_<s>_sd : mean and s.d. of the envelope of s = V (mV), rate (Hz)
@@ -155,9 +157,14 @@ class EnvelopeCriterion(Criterion):
     constraints (feasible when all <= 0), over TARGET_POPS for ratio/envelope:
         rate     : rate of every population below RATE_MAX
         vfloor   : vlow of every population above V_FLOOR
-        ratio    : ratio_<s> <= RATIO_MAX[s]
+        ratio    : ratio_<s> <= RATIO_MAX[s]; violation 1 - RATIO_MAX/ratio, in [0, 1],
+                   1 for a silent signal (ratio inf)
         envelope : lo <= env - env_sd and env + env_sd <= hi, (lo, hi) = ENV_INTERVAL[s]
-                   (violation divided by hi - lo: unitless)
+                   (violation divided by hi - lo: unitless; a silent signal has env = 0)
+    The violations are on comparable scales, silent the worst: while no trial is
+    feasible, TPE ranks the trials by the sum of their violations (with a fixed
+    violation for silent trials, smaller than that of bursting ones, it drove
+    the v5 scan into silent networks).
     hit = feasible
     score (maximized) = min over TARGET_POPS and signals of 1/ratio (band-ness,
     ~1 for a pure oscillation in BAND), 0 if runaway or too short
@@ -192,7 +199,9 @@ class EnvelopeCriterion(Criterion):
         freqs, W, env = band_envelope(x, dt*1e-3, self.BAND, self.N_FREQS, self.W0)
         e0, e1 = int(self.edge()/dt), len(x)-int(self.edge()/dt)
         x, W, env = x[e0:e1], W[:, e0:e1], env[e0:e1]
-        if np.mean(env) == 0 or not np.all(np.isfinite(x)):   # silent or corrupted
+        # silent (flat signal: the envelope can still be > 0 from activity in the
+        # cut edges, which would give ratio = 0) or corrupted
+        if not np.all(np.isfinite(x)) or np.std(x) == 0 or np.mean(env) == 0:
             return dict(env=0., env_sd=0., ratio=np.inf, freq=0.), None
         c = envelope_condition(env, self.ENV_INTERVAL[s], signal=x, ratio_max=self.RATIO_MAX[s])
         return dict(env=c['mean'], env_sd=c['sd'], ratio=c['ratio'],
@@ -200,7 +209,7 @@ class EnvelopeCriterion(Criterion):
 
     def measures(self, rec):
         TP, dt = self.TARGET_POPS, rec['dt']
-        i0 = int(max(rec['t_transient']-self.edge(), 0)/dt)  # the edge covers the transient
+        i0 = int(rec['t_transient']/dt)  # the transform starts after the transient
         n = rec['V'][TP[0]].shape[1]-i0
         exploded = bool(rec['exploded']) or (n*dt-2*self.edge() < self.MIN_DURATION)
         m = dict(exploded=exploded, rate={}, vlow={})
@@ -227,10 +236,10 @@ class EnvelopeCriterion(Criterion):
             for s in self.SIGNALS:
                 c = conds[(p, s)]
                 lo, hi = self.ENV_INTERVAL[s]
-                if c is None:  # silent
-                    ratio_v, env_v, score = max(ratio_v, 1.), max(env_v, 1.), 0.
+                if c is None:  # silent: ratio inf, envelope 0 (below the interval)
+                    ratio_v, env_v, score = 1., max(env_v, lo/(hi-lo)), 0.
                     continue
-                ratio_v = max(ratio_v, c['ratio_violation'])
+                ratio_v = max(ratio_v, max(1-self.RATIO_MAX[s]/c['ratio'], 0.))
                 env_v = max(env_v, c['violation']/(hi-lo))
                 score = min(score, 1/c['ratio'])
         m['violations'] = dict(
@@ -297,7 +306,7 @@ criterion = EnvelopeCriterion(
     v_floor=-85.)                                 # mV, 1st percentile of V
 
 # 6 s: ~4 s analyzed once the transient and the edges of the wavelets (~1 s each) are removed
-scan = Scan(Model, 'slow-oscill-v5', params, criterion,
+scan = Scan(Model, 'slow-oscill-v6', params, criterion,
             tstop=6000*ms, t_transient=500*ms,
             n_record=20, v_dt=1*ms, max_rate=50*Hz, axis_range=RANGE)
 
