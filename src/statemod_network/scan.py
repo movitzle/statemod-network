@@ -191,7 +191,8 @@ class Criterion:
     rec, the record of a trial (see Scan.simulate):
         t (ms), dt (ms), V {pop: (n, T) mV, clipped at VT}, rate {pop: (T,) Hz,
         population rate averaged in bins of dt}, mean_rate {pop: Hz},
-        exploded, t_transient (ms)
+        spikes {pop: (neuron indices, times in ms)}, N {pop: size},
+        exploded, t_transient (ms), t_stop (ms, < tstop if stopped as runaway)
 
     CATEGORIES: ordered {key: description} of the outcomes, for the counts:
     'runaway', then the constraints (the first violated one is the category),
@@ -343,7 +344,7 @@ class Scan:
         net.run(M['tstop'])
         dt = float(self.V_DT/ms)
         rec = dict(dt=dt, exploded=state['exploded'], t_transient=float(self.T_TRANSIENT/ms),
-                   V={}, rate={}, mean_rate={})
+                   t_stop=float(net.t/ms), V={}, rate={}, mean_rate={}, spikes={}, N={})
         for p in pops:
             VT = float(M['populations'][p]['params']['VT']/mV)
             rec['V'][p] = np.minimum(np.array(net['%s_state' % p].V/mV), VT)
@@ -351,6 +352,9 @@ class Scan:
             n = max(1, int(round(dt/float(M['dt']/ms))))
             rec['rate'][p] = rate[:len(rate)//n*n].reshape(-1, n).mean(1)
             rec['mean_rate'][p] = net['%s_spikes' % p].num_spikes/M['populations'][p]['N']/float(M['tstop']/b2.second)
+            sp = net['%s_spikes' % p]
+            rec['spikes'][p] = (np.asarray(sp.i), np.asarray(sp.t/ms))
+            rec['N'][p] = M['populations'][p]['N']
         rec['t'] = np.arange(rec['V'][pops[0]].shape[1])*dt
         return rec
 
