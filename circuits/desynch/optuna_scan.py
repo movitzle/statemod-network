@@ -43,37 +43,7 @@ sys.path.insert(0, str(HERE))
 from baseline import Model, MOD_ONSET, MOD_WIDTH
 from statemod_network.scan import Scan, Criterion, Indegree
 from statemod_network.wavelet import band_envelope, edge_duration
-
-
-def cv2(i, t, t0, t1):
-    """
-    mean CV2 (Holt et al. 1996) of the spike trains, pooled over all pairs of
-    consecutive ISIs within [t0, t1] (ms): 2|I2 - I1|/(I2 + I1), ~1 for Poisson,
-    0 for regular firing, insensitive to slow rate changes; and the number of pairs
-    """
-    keep = (t >= t0) & (t <= t1)
-    i, t = i[keep], t[keep]
-    order = np.lexsort((t, i))
-    i, t = i[order], t[order]
-    isi, same = np.diff(t), i[1:] == i[:-1]     # ISIs, within a neuron
-    I1, I2 = isi[:-1], isi[1:]
-    ok = same[:-1] & same[1:] & (I1+I2 > 0)     # consecutive ISIs of one neuron
-    if not ok.any():
-        return np.nan, 0
-    return float(np.mean(2*np.abs(I2[ok]-I1[ok])/(I2[ok]+I1[ok]))), int(ok.sum())
-
-
-def count_correlation(t, N, t0, t1, bin_):
-    """
-    mean pairwise spike-count correlation estimated from the population counts
-    in bins of bin_ (ms): c = (F - 1)/(N - 1), F = var/mean of the counts (Fano
-    factor), from var(sum) = N var_i (1 + (N-1) c) with Poisson-like neurons
-    (var_i = mean_i); ~0 for independent neurons, slow co-modulations included
-    """
-    counts = np.histogram(t, bins=np.arange(t0, t1+bin_/2, bin_))[0]
-    if counts.mean() == 0:
-        return np.nan
-    return float((counts.var()/counts.mean()-1)/(N-1))
+from statemod_network.spikes import cv2, count_correlation
 
 
 class DesynchCriterion(Criterion):
@@ -289,6 +259,76 @@ criterion = DesynchCriterion(
 scan = Scan(Model, 'desynch-v1', params, criterion,
             tstop=Model['tstop'], t_transient=500*ms,
             n_record=20, v_dt=1*ms, max_rate=50*Hz)
+
+
+# exported trial: a script (and VS Code interactive window cells) running the
+# trial's network; `__file__` is undefined in the interactive window, whose
+# working directory is the file's folder (default jupyter.notebookFileRoot)
+OUTPUT_TEMPLATE = '''"""
+%(name)s, trial %(trial_id)s, exported from optuna_results.ipynb
+(baseline.py with: %(params)s)
+"""
+# %%%%
+import copy, pathlib, importlib.util
+
+import matplotlib.pylab as plt
+from brian2 import ms
+
+
+def _folder():
+    \"\"\"
+    this folder (circuits/desynch): from __file__ (script), else from the file
+    run by the VS Code interactive window, else searched from the working
+    directory, which can be another folder (e.g. circuits/oscill when the
+    interactive window's kernel was started there)
+    \"\"\"
+    cwd = pathlib.Path.cwd()
+    candidates = [pathlib.Path(globals()[f]).resolve().parent
+                  for f in ('__file__', '__vsc_ipynb_file__') if f in globals()]
+    candidates += [d / 'circuits' / 'desynch' for d in (cwd, *cwd.parents)] + [cwd]
+    for c in candidates:
+        if c.name == 'desynch' and (c / 'baseline.py').exists() and (c / 'optuna_scan.py').exists():
+            return c
+    raise FileNotFoundError('circuits/desynch not found from %%s' %% cwd)
+
+
+HERE = _folder()
+
+# baseline.py by its path (a plain `import baseline` would be ambiguous)
+_spec = importlib.util.spec_from_file_location('desynch_baseline', HERE / 'baseline.py')
+baseline = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(baseline)
+import snd_utils as su   # prelim/, put on sys.path by baseline.py
+
+Model = copy.deepcopy(baseline.Model)
+INDEGREES = %(indegrees)r
+for proj, k in INDEGREES.items():
+    Model['projections'][proj]['indegree'] = k
+
+# %%%%
+if __name__ == '__main__':
+    from statemod_network import set_style
+    set_style('dark')
+    # run the simulation (V of 3 neurons per population) and plot it, onset of ModExc dotted
+    data = su.simulation(Model, with_Vm=3, verbose=True)
+    fig, AX = su.activity_plots(data, figsize=(10, 9))
+    for ax in AX:
+        ax.axvline(baseline.MOD_ONSET/ms, color='tab:red', ls=':', lw=0.8)
+    plt.show()
+# %%%%
+'''
+
+
+def export_trial(name, trial_id, output=HERE / 'output.py'):
+    """ writes `output`: baseline.py's Model with the indegrees of the trial """
+    params = scan.get_trial(name, trial_id).params
+    src = OUTPUT_TEMPLATE % dict(
+        name=name, trial_id=trial_id,
+        params=', '.join('%s=%s' % kv for kv in params.items()),
+        indegrees={scan.params[k].projection: int(v) for k, v in params.items()})
+    pathlib.Path(output).write_text(src)
+    print('trial %s -> %s' % (trial_id, output))
+
 
 if __name__ == '__main__':
     scan.cli(__doc__)

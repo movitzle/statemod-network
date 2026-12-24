@@ -205,8 +205,17 @@ class Criterion:
     def measures(self, rec):
         raise NotImplementedError
 
+    def violations(self, m):
+        """
+        {constraint: value} of a stored trial, as used by the analysis (feasible,
+        hit, category): by default those stored when the trial ran; a criterion
+        can recompute them from the stored measures with its current thresholds
+        (re-evaluate a study with other thresholds, no re-simulation)
+        """
+        return m['violations']
+
     def feasible(self, m):
-        return all(v <= 0 for v in m['violations'].values())
+        return all(v <= 0 for v in self.violations(m).values())
 
     def hit(self, m):
         return self.feasible(m)
@@ -219,8 +228,9 @@ class Criterion:
         """ first failed criterion """
         if m['exploded']:
             return 'runaway'
+        viol = self.violations(m)
         for key in self.CATEGORIES:
-            if m['violations'].get(key, 0) > 0:
+            if viol.get(key, 0) > 0:
                 return key
         return 'hit' if self.hit(m) else 'small'
 

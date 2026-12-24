@@ -6,7 +6,7 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 # lab notebook (Obsidian), mirrors the folders of the repo
 NOTEBOOK = pathlib.Path(os.environ.get(
     'STATEMOD_NOTEBOOK',
-    '~/Documents/Notebook/Projects/Movitz-Postdoc/thalamo-cortical-Ntwk')).expanduser()
+    '~/Documents/Notebook/Projects/TC-Dyn-Wakefulness/network-model')).expanduser()
 
 
 def notes_dir(path):

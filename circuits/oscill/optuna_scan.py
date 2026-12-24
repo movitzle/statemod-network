@@ -227,27 +227,43 @@ class EnvelopeCriterion(Criterion):
                 sm, conds[(p, s)] = self.signal_measures(x[i0:], dt, s)
                 m['env_%s' % s][p], m['env_%s_sd' % s][p] = sm['env'], sm['env_sd']
                 m['ratio_%s' % s][p], m['freq_%s' % s][p] = sm['ratio'], sm['freq']
+        m['violations'] = self.violations(m)
         if exploded:
-            m['violations'] = dict(rate=1., vfloor=1., ratio=1., envelope=1.)
             m['score'] = 0.
             return m
-        ratio_v, env_v, score = 0., 0., np.inf
+        score = np.inf
         for p in TP:
             for s in self.SIGNALS:
-                c = conds[(p, s)]
-                lo, hi = self.ENV_INTERVAL[s]
-                if c is None:  # silent: ratio inf, envelope 0 (below the interval)
-                    ratio_v, env_v, score = 1., max(env_v, lo/(hi-lo)), 0.
-                    continue
-                ratio_v = max(ratio_v, max(1-self.RATIO_MAX[s]/c['ratio'], 0.))
-                env_v = max(env_v, c['violation']/(hi-lo))
-                score = min(score, 1/c['ratio'])
-        m['violations'] = dict(
-            rate=max(max(m['rate'][p]-self.RATE_MAX.get(p, np.inf), 0) for p in m['rate']),
-            vfloor=max(max(self.V_FLOOR-m['vlow'][p], 0) for p in m['vlow']),
-            ratio=float(ratio_v), envelope=float(env_v))
+                r = m['ratio_%s' % s][p]
+                score = min(score, 0. if conds[(p, s)] is None else 1/r if r > 0 else np.inf)
         m['score'] = float(score)
         return m
+
+    def violations(self, m):
+        """
+        constraints of a trial from its measures, with the current thresholds
+        (RATE_MAX, V_FLOOR, RATIO_MAX, ENV_INTERVAL): used when the trial runs, and
+        by the analysis of stored trials, e.g. a study re-evaluated with a looser
+        RATIO_MAX (no re-simulation; see the class docstring for the definitions)
+        """
+        if m['exploded']:
+            return dict(rate=1., vfloor=1., ratio=1., envelope=1.)
+        ratio_v, env_v = 0., 0.
+        for p in self.TARGET_POPS:
+            for s in self.SIGNALS:
+                lo, hi = self.ENV_INTERVAL[s]
+                r = m['ratio_%s' % s][p]
+                if not np.isfinite(r):  # silent: ratio inf, envelope 0 (below the interval)
+                    ratio_v, env_v = 1., max(env_v, lo/(hi-lo))
+                    continue
+                mean, sd = m['env_%s' % s][p], m['env_%s_sd' % s][p]
+                if r > 0:
+                    ratio_v = max(ratio_v, max(1-self.RATIO_MAX[s]/r, 0.))
+                env_v = max(env_v, max(lo-(mean-sd), (mean+sd)-hi, 0)/(hi-lo))
+        return dict(
+            rate=float(max(max(m['rate'][p]-self.RATE_MAX.get(p, np.inf), 0) for p in m['rate'])),
+            vfloor=float(max(max(self.V_FLOOR-m['vlow'][p], 0) for p in m['vlow'])),
+            ratio=float(ratio_v), envelope=float(env_v))
 
     def describe(self, m, pops=None):
         def one(p):

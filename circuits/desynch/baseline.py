@@ -15,7 +15,8 @@ import sys, copy, pathlib, importlib.util
 import numpy as np
 from brian2 import ms, mV, nS, pF, pA, Hz
 
-HERE = pathlib.Path(__file__).resolve().parent
+# this folder (in an interactive session: no __file__, the cwd is this folder)
+HERE = pathlib.Path(__file__).resolve().parent if '__file__' in globals() else pathlib.Path.cwd()
 sys.path.insert(0, str(HERE.parents[1] / 'prelim'))  # snd_utils, used by oscill/output.py
 import snd_utils as su
 

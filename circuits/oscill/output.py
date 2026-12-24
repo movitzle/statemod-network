@@ -4,11 +4,15 @@ slow-oscill-v3-tpe, trial 6660, exported from optuna_results.ipynb
 
 """
 # %%
-import sys
+import sys, pathlib
 
 import numpy as np
 import matplotlib.pylab as plt
 from brian2 import ms, mV, nS, pF, pA, Hz
+
+# snd_utils lives in prelim/ (in an interactive session: no __file__, the cwd is this folder)
+HERE = pathlib.Path(__file__).resolve().parent if '__file__' in globals() else pathlib.Path.cwd()
+sys.path.insert(0, str(HERE.parents[1] / 'prelim'))
 import snd_utils as su
 
 ################################################################
